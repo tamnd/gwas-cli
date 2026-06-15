@@ -2,30 +2,26 @@ package gwas
 
 import (
 	"context"
-	"net/url"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes gwas as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes the GWAS Catalog as a kit Domain: a driver that a
+// multi-domain host (ant) enables with a single blank import,
 //
 //	import _ "github.com/tamnd/gwas-cli/gwas"
 //
 // exactly as a database/sql program enables a driver with `import _
 // "github.com/lib/pq"`. The init below registers it; the host then dereferences
 // gwas:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone gwas binary (see cli.NewApp), so the
+// Domain also builds the standalone gwas binary (see cmd/gwas/main.go), so the
 // binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the gwas driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the GWAS Catalog driver. It carries no state; the per-run client
+// is built by the factory Register hands kit.
 type Domain struct{}
 
 // Info describes the scheme, the hostnames a pasted link is matched against, and
@@ -36,138 +32,132 @@ func (Domain) Info() kit.DomainInfo {
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "gwas",
-			Short:  "A command line for gwas.",
-			Long: `A command line for gwas.
+			Short:  "Read public NHGRI-EBI GWAS Catalog records.",
+			Long: `Read public NHGRI-EBI GWAS Catalog records.
 
-gwas reads public gwas data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+gwas reads from the GWAS Catalog REST API (217k+ studies) over plain HTTPS,
+shapes it into clean records, and prints output that pipes into the rest of your
+tools. No API key required.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/gwas-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `gwas page` and
-	// `ant get gwas://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// recent: list recent GWAS Catalog studies (paginated).
+	kit.Handle(app, kit.OpMeta{Name: "recent", Group: "read", List: true,
+		Summary: "List recent GWAS Catalog studies"}, listStudies)
 
-	// List op: members of a page, the home of `gwas links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// gwas://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// study: fetch a single study by accession ID.
+	kit.Handle(app, kit.OpMeta{Name: "study", Group: "read", Single: true,
+		Summary: "Fetch a GWAS study by accession ID", URIType: "study", Resolver: true,
+		Args: []kit.Arg{{Name: "accession", Help: "GWAS study accession ID (e.g. GCST000854)"}}}, getStudy)
+
+	// count: show the total number of GWAS studies.
+	kit.Handle(app, kit.OpMeta{Name: "count", Group: "read", Single: true,
+		Summary: "Show total GWAS study count"}, getCount)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the GWAS Catalog client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	gcfg := DefaultConfig()
 	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
+		gcfg.UserAgent = cfg.UserAgent
 	}
 	if cfg.Rate > 0 {
-		c.Rate = cfg.Rate
+		gcfg.Rate = cfg.Rate
 	}
 	if cfg.Retries > 0 {
-		c.Retries = cfg.Retries
+		gcfg.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		gcfg.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClientWithConfig(gcfg), nil
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type listInput struct {
+	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Offset int     `kit:"flag"         help:"page offset"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type studyRef struct {
+	Accession string  `kit:"arg"    help:"GWAS study accession ID (e.g. GCST000854)"`
+	Client    *Client `kit:"inject"`
+}
+
+type countInput struct {
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func listStudies(ctx context.Context, in listInput, emit func(*Study) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	studies, _, err := in.Client.SearchStudies(ctx, limit, in.Offset)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, s := range studies {
+		if err := emit(s); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full gwas.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized gwas reference: %q", input)
+func getStudy(ctx context.Context, in studyRef, emit func(*Study) error) error {
+	s, err := in.Client.GetStudy(ctx, in.Accession)
+	if err != nil {
+		return mapErr(err)
 	}
-	return "page", id, nil
+	return emit(s)
+}
+
+func getCount(ctx context.Context, in countInput, emit func(*Count) error) error {
+	n, err := in.Client.GetCount(ctx)
+	if err != nil {
+		return mapErr(err)
+	}
+	return emit(&Count{Label: "studies", Total: n})
+}
+
+// --- Resolver: pure string functions, no network ---
+
+// Classify turns any accepted input into the canonical (type, id).
+// Any non-empty string is treated as a GWAS study accession (e.g. GCST000854).
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("empty GWAS reference")
+	}
+	return "study", input, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "study":
+		return "https://www.ebi.ac.uk/gwas/study/" + id, nil
+	default:
 		return "", errs.Usage("gwas has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
 // mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// exit code.
 func mapErr(err error) error {
 	return err
 }

@@ -1,70 +1,82 @@
 // Package gwas is the library behind the gwas command line:
-// the HTTP client, request shaping, and the typed data models for gwas.
+// the HTTP client, request shaping, and the typed data models for the
+// NHGRI-EBI GWAS Catalog.
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// transient failures (429 and 5xx) that any public API throws under load.
 package gwas
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to gwas. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "gwas/dev (+https://github.com/tamnd/gwas-cli)"
+// Host is the GWAS Catalog host, used for URI resolution and the domain Hosts list.
+const Host = "www.ebi.ac.uk"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at gwas.com; change it once you
-// know the real endpoints you want to read.
-const Host = "gwas.com"
+// baseURL is the GWAS Catalog REST API root every request is built from.
+const baseURL = "https://www.ebi.ac.uk/gwas/rest/api"
 
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
-
-// Client talks to gwas over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config carries the tunable parameters for the GWAS Catalog client.
+type Config struct {
+	BaseURL   string
+	Rate      time.Duration
+	Retries   int
+	Timeout   time.Duration
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+// DefaultConfig returns a Config with sensible defaults for the GWAS Catalog REST API.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   baseURL,
+		Rate:      500 * time.Millisecond,
+		Retries:   3,
+		Timeout:   30 * time.Second,
+		UserAgent: "gwas-cli/0.1.0 (github.com/tamnd/gwas-cli)",
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client talks to the GWAS Catalog REST API over HTTP.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	last time.Time
+}
+
+// NewClient returns a Client with the default config.
+func NewClient() *Client {
+	return NewClientWithConfig(DefaultConfig())
+}
+
+// NewClientWithConfig returns a Client using the given config.
+func NewClientWithConfig(cfg Config) *Client {
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = baseURL
+	}
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// Get fetches rawURL and returns the response body, pacing and retrying.
+func (c *Client) Get(ctx context.Context, rawURL string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(backoff(attempt)):
+			case <-time.After(c.backoff(attempt)):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.do(ctx, rawURL)
 		if err == nil {
 			return body, nil
 		}
@@ -73,18 +85,18 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, fmt.Errorf("get %s: %w", rawURL, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string) (body []byte, retry bool, err error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
@@ -106,16 +118,16 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 
 // pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
 }
 
-func backoff(attempt int) time.Duration {
+func (c *Client) backoff(attempt int) time.Duration {
 	d := time.Duration(attempt) * 500 * time.Millisecond
 	if d > 5*time.Second {
 		d = 5 * time.Second
@@ -123,78 +135,139 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on gwas.com. It is a stand-in for the typed records you
-// will model from the real gwas endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `gwas cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- wire types (unexported) ---
+
+type wireTrait struct {
+	Trait string `json:"trait"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
+type wireAuthor struct {
+	Fullname string `json:"fullname"`
+}
+
+type wirePubInfo struct {
+	PubMedID string     `json:"pubmedId"`
+	Date     string     `json:"publicationDate"`
+	Journal  string     `json:"publication"`
+	Title    string     `json:"title"`
+	Author   wireAuthor `json:"author"`
+}
+
+type wirePlatform struct {
+	Manufacturer string `json:"manufacturer"`
+}
+
+type wireStudy struct {
+	AccessionID     string        `json:"accessionId"`
+	DiseaseTrait    wireTrait     `json:"diseaseTrait"`
+	PublicationInfo wirePubInfo   `json:"publicationInfo"`
+	InitialSample   string        `json:"initialSampleSize"`
+	ReplSample      string        `json:"replicationSampleSize"`
+	SnpCount        int           `json:"snpCount"`
+	Platforms       []wirePlatform `json:"platforms"`
+}
+
+type wireStudiesEmbedded struct {
+	Studies []wireStudy `json:"studies"`
+}
+
+type wirePageInfo struct {
+	Size          int `json:"size"`
+	TotalElements int `json:"totalElements"`
+	TotalPages    int `json:"totalPages"`
+	Number        int `json:"number"`
+}
+
+type wireStudiesResp struct {
+	Embedded wireStudiesEmbedded `json:"_embedded"`
+	Page     wirePageInfo        `json:"page"`
+}
+
+// --- public output types ---
+
+// Study is a single GWAS Catalog study record.
+type Study struct {
+	ID            string `json:"id"                   kit:"id"` // accessionId like GCST000854
+	Trait         string `json:"trait,omitempty"`
+	PubMedID      string `json:"pubmed_id,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Journal       string `json:"journal,omitempty"`
+	Author        string `json:"author,omitempty"`
+	Date          string `json:"date,omitempty"`
+	InitialSample string `json:"initial_sample,omitempty"`
+	SnpCount      int    `json:"snp_count,omitempty"`
+}
+
+// Count holds the total number of studies in the GWAS Catalog.
+type Count struct {
+	Label string `json:"label" kit:"id"`
+	Total int    `json:"total"`
+}
+
+// --- client methods ---
+
+// SearchStudies returns up to limit studies starting at the given page offset.
+// It also returns the total number of studies available.
+func (c *Client) SearchStudies(ctx context.Context, limit, offset int) ([]*Study, int, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	u := fmt.Sprintf("%s/studies?size=%d&page=%d", c.cfg.BaseURL, limit, offset)
+	body, err := c.Get(ctx, u)
+	if err != nil {
+		return nil, 0, err
+	}
+	var resp wireStudiesResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, 0, fmt.Errorf("studies parse: %w", err)
+	}
+	out := make([]*Study, 0, len(resp.Embedded.Studies))
+	for _, w := range resp.Embedded.Studies {
+		out = append(out, studyFromWire(w))
+	}
+	return out, resp.Page.TotalElements, nil
+}
+
+// GetStudy fetches a single study by its GWAS Catalog accession ID (e.g. GCST000854).
+func (c *Client) GetStudy(ctx context.Context, accessionID string) (*Study, error) {
+	u := fmt.Sprintf("%s/studies/%s", c.cfg.BaseURL, accessionID)
+	body, err := c.Get(ctx, u)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+	var w wireStudy
+	if err := json.Unmarshal(body, &w); err != nil {
+		return nil, fmt.Errorf("study parse: %w", err)
+	}
+	return studyFromWire(w), nil
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
+// GetCount returns the total number of studies in the GWAS Catalog.
+func (c *Client) GetCount(ctx context.Context) (int, error) {
+	u := fmt.Sprintf("%s/studies?size=1&page=0", c.cfg.BaseURL)
+	body, err := c.Get(ctx, u)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+	var resp wireStudiesResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return 0, fmt.Errorf("count parse: %w", err)
 	}
-	return out, nil
+	return resp.Page.TotalElements, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
+// --- helpers ---
 
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+func studyFromWire(w wireStudy) *Study {
+	return &Study{
+		ID:            w.AccessionID,
+		Trait:         w.DiseaseTrait.Trait,
+		PubMedID:      w.PublicationInfo.PubMedID,
+		Title:         w.PublicationInfo.Title,
+		Journal:       w.PublicationInfo.Journal,
+		Author:        w.PublicationInfo.Author.Fullname,
+		Date:          w.PublicationInfo.Date,
+		InitialSample: w.InitialSample,
+		SnpCount:      w.SnpCount,
 	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
 }
