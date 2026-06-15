@@ -1,0 +1,10 @@
+title       = "gwas"
+baseURL     = "https://gwas-cli.tamnd.com/"
+description = "A command line for gwas."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/gwas-cli"
