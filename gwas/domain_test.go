@@ -7,7 +7,7 @@ import (
 )
 
 // These tests are offline: they exercise the URI driver's pure string functions
-// and the host wiring (mint, body, resolve), which need no network. The client's
+// and the host wiring (mint, resolve), which need no network. The client's
 // HTTP behaviour is covered in gwas_test.go.
 
 func TestDomainInfo(t *testing.T) {
@@ -24,53 +24,70 @@ func TestDomainInfo(t *testing.T) {
 }
 
 func TestClassify(t *testing.T) {
-	cases := []struct{ in, typ, id string }{
-		{"wiki/Go", "page", "wiki/Go"},
-		{"/about/", "page", "about"},
-		{"https://" + Host + "/team/contact", "page", "team/contact"},
+	typ, id, err := Domain{}.Classify("GCST000854")
+	if err != nil {
+		t.Fatalf("Classify: unexpected error: %v", err)
 	}
-	for _, tc := range cases {
-		typ, id, err := Domain{}.Classify(tc.in)
-		if err != nil || typ != tc.typ || id != tc.id {
-			t.Errorf("Classify(%q) = (%q, %q, %v), want (%q, %q, nil)",
-				tc.in, typ, id, err, tc.typ, tc.id)
-		}
+	if typ != "study" {
+		t.Errorf("type = %q, want study", typ)
+	}
+	if id != "GCST000854" {
+		t.Errorf("id = %q, want GCST000854", id)
+	}
+}
+
+func TestClassifyEmpty(t *testing.T) {
+	_, _, err := Domain{}.Classify("")
+	if err == nil {
+		t.Error("Classify(\"\") should return an error")
+	}
+	_, _, err = Domain{}.Classify("   ")
+	if err == nil {
+		t.Error("Classify(whitespace) should return an error")
 	}
 }
 
 func TestLocate(t *testing.T) {
-	got, err := Domain{}.Locate("page", "wiki/Go")
-	want := "https://" + Host + "/wiki/Go"
-	if err != nil || got != want {
-		t.Errorf("Locate = (%q, %v), want (%q, nil)", got, err, want)
+	got, err := Domain{}.Locate("study", "GCST000854")
+	want := "https://www.ebi.ac.uk/gwas/study/GCST000854"
+	if err != nil {
+		t.Fatalf("Locate: unexpected error: %v", err)
+	}
+	if got != want {
+		t.Errorf("Locate = %q, want %q", got, want)
 	}
 }
 
-// TestHostWiring mounts the driver in a kit Host (the runtime ant drives) and
-// checks the round trip: a record mints to its URI, its body is readable, and a
-// bare id resolves back to the same URI. The init in domain.go registers the
-// domain, so kit.Open finds it.
+func TestLocateUnknown(t *testing.T) {
+	_, err := Domain{}.Locate("page", "GCST000854")
+	if err == nil {
+		t.Error("Locate with unknown type should return an error")
+	}
+}
+
+// TestHostWiring mounts the driver in a kit Host and checks the round trip:
+// a record mints to its URI, and a bare id resolves back to the same URI.
+// The init in domain.go registers the domain, so kit.Open finds it.
 func TestHostWiring(t *testing.T) {
 	h, err := kit.Open()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	p := &Page{ID: "wiki/Go", URL: "https://" + Host + "/wiki/Go", Title: "Go", Body: "Go is a language."}
-	u, err := h.Mint(p)
+	s := &Study{
+		ID:    "GCST000854",
+		Trait: "suicide attempts in mood disorder",
+	}
+	u, err := h.Mint(s)
 	if err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
-	if want := "gwas://page/wiki/Go"; u.String() != want {
+	if want := "gwas://study/GCST000854"; u.String() != want {
 		t.Errorf("Mint = %q, want %q", u.String(), want)
 	}
 
-	if body, ok := h.Body(p); !ok || body == "" {
-		t.Errorf("Body = (%q, %v), want non-empty", body, ok)
-	}
-
-	got, err := h.ResolveOn("gwas", "about")
-	if err != nil || got.String() != "gwas://page/about" {
-		t.Errorf("ResolveOn = (%q, %v), want gwas://page/about", got.String(), err)
+	got, err := h.ResolveOn("gwas", "GCST000855")
+	if err != nil || got.String() != "gwas://study/GCST000855" {
+		t.Errorf("ResolveOn = (%q, %v), want gwas://study/GCST000855", got.String(), err)
 	}
 }
